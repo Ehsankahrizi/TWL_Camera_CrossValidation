@@ -105,6 +105,9 @@ def event_id_of(ev_dir, marker="event.json"):
         return None
 
 
+DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")          # the sync's own day folders, e.g. 2026-11-26
+
+
 def name_event_folders(dest, mirror_ids, marker="event.json"):
     """Rename Box event folders to their HTF/day names; returns {event_id: Box folder Path}.
 
@@ -115,6 +118,8 @@ def name_event_folders(dest, mirror_ids, marker="event.json"):
     here = {}                                           # event_id → current Box folder
     for m in (marker,) if isinstance(marker, str) else marker:
         for ev_json in dest.glob(f"*/*/{m}"):
+            if not DATE_DIR.match(ev_json.parent.parent.name):
+                continue                                # people's own folders (copies of events): leave alone
             eid = event_id_of(ev_json.parent, m)
             if eid:
                 here[eid] = ev_json.parent
@@ -400,7 +405,7 @@ def news_page(lsr, news, folder_name):
 """
 
 
-FLOOD_ANSWERS = ["Yes", "No", "NaN", "Invalid"]
+FLOOD_ANSWERS = ["Yes", "Time only", "No", "NaN", "Invalid"]
 ANSWER_HEADER = "Does it report flooding here?"
 NOTES_HEADER = "Notes (optional)"
 KEY_HEADER = "Row key (hidden)"
@@ -468,7 +473,7 @@ def write_news_workbook(news_dest, lsr, news, names):
     """HTF_flood_reports.xlsx.
 
     "All reports": one row per NWS report and per news article (column B "Source"), with two
-    yellow columns to fill in by hand: a Yes/No/NaN/Invalid drop-down and notes. Typed answers
+    yellow columns to fill in by hand: a Yes/Time only/No/NaN/Invalid drop-down and notes. Typed answers
     are carried over on every rebuild (matched by a hidden row key; rows that disappear keep
     their answer at the bottom), the new file is checked before it replaces the old one, and
     the old one is backed up. "Events": one row per event checked. "Instructions", "Progress".
@@ -555,14 +560,21 @@ def write_news_workbook(news_dest, lsr, news, names):
         ("What to fill in", f"Only the YELLOW cells: '{ANSWER_HEADER}' (choose from the drop-down) and, if useful, "
                             f"'{NOTES_HEADER}'. Do not edit other columns; the sheet is rebuilt every hour and "
                             "keeps only the yellow cells."),
-        ("Yes", "It reports water on roads, yards or other normally dry land near the HTF point, during or "
-                "close to the event window."),
-        ("No", "It is about this place and time but says there was no flooding, or only a forecast or warning "
-               "that did not happen."),
-        ("NaN = cannot tell", "The article cannot be opened (paywall, broken link) or does not say clearly. "
-                              "Write the reason in Notes."),
-        ("Invalid = not relevant", "It is about another place, another date, river or rain flooding only, or an "
-                                   "unrelated topic. Write the reason in Notes."),
+        ("Yes", "Flooding (water on roads, yards or other normally dry land) within about 50 km of the HTF "
+                "point, on the same type of shoreline (ocean vs. sound/bay), during the same high tide as the "
+                "window (about 6 h before or after). Write place, distance and side in Notes."),
+        ("Time only", "Flooding on the same high tide as the window, but the place does not match: more than "
+                      "about 50 km away, a different type of shoreline, or only the county or state is named. "
+                      "Write place, distance and side in Notes."),
+        ("No", "It is about this place and time and clearly says there was no flooding."),
+        ("NaN = cannot tell", "The article cannot be opened (paywall, broken link), does not say clearly, or is "
+                              "only a forecast or warning that does not say what happened. Write the reason in "
+                              "Notes."),
+        ("Invalid = not relevant", "The flooding was on a different high tide (whatever the place), river or "
+                                   "rain flooding only, or an unrelated topic. Write the reason in Notes."),
+        ("Time of flooding", "Use the time the flooding happened according to the article, not the publication "
+                             "time in columns D and E (for news the time of day is not real; Google News gives "
+                             "only the date)."),
         ("Source (column B)", "'NWS storm report' = official National Weather Service Local Storm Report. "
                               "'News article' = found by Google News; 'News label' and 'News score' are only a "
                               "keyword guess from the headline."),
@@ -574,7 +586,7 @@ def write_news_workbook(news_dest, lsr, news, names):
         if b:
             c = ins.cell(row=i, column=2, value=b)
             c.alignment = Alignment(wrap_text=True, vertical="top")
-            ins.row_dimensions[i].height = 32
+            ins.row_dimensions[i].height = 48
             if a in ("What to fill in",):
                 c.fill = yellow
 
@@ -587,7 +599,7 @@ def write_news_workbook(news_dest, lsr, news, names):
         ws.column_dimensions[c.column_letter].width = wdt
     ws.row_dimensions[1].height = 32
     dv = DataValidation(type="list", formula1='"' + ",".join(FLOOD_ANSWERS) + '"', allow_blank=True,
-                        error="Choose Yes, No, NaN or Invalid from the list.", errorTitle=ANSWER_HEADER)
+                        error="Choose Yes, Time only, No, NaN or Invalid from the list.", errorTitle=ANSWER_HEADER)
     ws.add_data_validation(dv)
     for r_i, r in enumerate(rows, 2):
         for _, _, key in FLOOD_COLUMNS:
@@ -610,8 +622,9 @@ def write_news_workbook(news_dest, lsr, news, names):
     for key in ("answer", "notes"):
         ws.cell(row=1, column=FCOL[key]).fill = yellow
     ws.cell(row=1, column=FCOL["answer"]).comment = Comment(
-        "Yes = reports flooding here during the event; No = says there was none, or only a warning; "
-        "NaN = cannot tell (paywall, unclear); Invalid = other place/date/topic. See Instructions.", "HTF review")
+        "Yes = flooding on the same high tide, within ~50 km, same shoreline; Time only = same high tide but "
+        "the place does not match; No = says there was none; NaN = cannot tell (paywall, unclear, forecast "
+        "only); Invalid = other high tide or topic. See Instructions.", "HTF review")
 
     # ── Events ──
     ev_ws = wb.create_sheet("Events")
@@ -637,11 +650,12 @@ def write_news_workbook(news_dest, lsr, news, names):
     s = ws.cell(1, FCOL["source"]).column_letter
     rng, src = f"'All reports'!${a}$2:${a}${last}", f"'All reports'!${s}$2:${s}${last}"
     pr.append(["Review progress", "NWS storm report", "News article"])
-    for label, crit in (("Rows", None), ("Yes", "Yes"), ("No", "No"), ("NaN", "NaN"), ("Invalid", "Invalid")):
+    for label, crit in (("Rows", None), *((x, x) for x in FLOOD_ANSWERS)):
         f = (lambda kind: f'=COUNTIF({src},"{kind}")') if crit is None else \
             (lambda kind, crit=crit: f'=COUNTIFS({src},"{kind}",{rng},"{crit}")')
         pr.append([label, f("NWS storm report"), f("News article")])
-    pr.append(["Not answered yet", "=B2-SUM(B3:B6)", "=C2-SUM(C3:C6)"])
+    end = 2 + len(FLOOD_ANSWERS)
+    pr.append(["Not answered yet", f"=B2-SUM(B3:B{end})", f"=C2-SUM(C3:C{end})"])
     for c in pr[1]:
         c.font = Font(bold=True)
 
